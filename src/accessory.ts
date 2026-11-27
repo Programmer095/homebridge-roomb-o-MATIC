@@ -2,6 +2,8 @@ import type { API, CharacteristicValue, Logging, PlatformAccessory, Service } fr
 
 import type { LocalRobot } from 'dorita980'
 
+import { join } from 'node:path'
+
 import dorita980 from 'dorita980'
 
 import {
@@ -12,6 +14,7 @@ import {
   RUN_MODE_IDLE,
   startMission,
 } from './mission.js'
+import { HistoryFile, MissionTracker } from './missionHistory.js'
 import { buildMatterDefinition, phaseIsCleaning, phaseToOperational } from './matterVacuum.js'
 import { publicSerial, safeError } from './redact.js'
 import { withTimeout } from './timeout.js'
@@ -58,7 +61,7 @@ export class RoombaAccessory {
     private readonly api: API,
     private readonly accessory: PlatformAccessory,
     private device: DeviceConfig,
-    options?: { robotFactory?: RobotFactory, matter?: MatterBridge },
+    options?: { robotFactory?: RobotFactory, matter?: MatterBridge, historyPath?: string | false },
   ) {
     this.device = sanitizeDevice(device)
     const { blid, robotpwd, ipaddress, name } = this.device
@@ -88,6 +91,11 @@ export class RoombaAccessory {
 
     if (typeof this.robot.getRobotState === 'function') {
       this.log.info(`${this.device.name}: Advanced state polling enabled.`)
+      const historyPath = options?.historyPath ?? this.defaultHistoryPath(matterSeed)
+      if (historyPath) {
+        this.history = new HistoryFile(historyPath, error => this.historyFailed(error))
+        this.log.info(`${this.device.name}: Recording missions and battery to ${historyPath}`)
+      }
       this.robot.on?.('state', (state) => {
         if (state && typeof state === 'object') {
           void this.queueState(state as Record<string, unknown>)
@@ -117,6 +125,21 @@ export class RoombaAccessory {
   private pendingState?: Record<string, unknown>
   private draining?: Promise<void>
   private reported: RobotIdentity = {}
+  private history?: HistoryFile
+  private readonly missions = new MissionTracker()
+  private historyWarned = false
+
+  private defaultHistoryPath(serial: string): string | undefined {
+    const storage = this.api.user?.storagePath?.()
+    return storage ? join(storage, 'roomb-o-matic', `${serial}-history.jsonl`) : undefined
+  }
+
+  private historyFailed(error: unknown): void {
+    if (!this.historyWarned) {
+      this.historyWarned = true
+      this.log.warn(`${this.device.name}: Could not write mission history — ${safeError(error, [this.device.robotpwd, this.device.blid])}`)
+    }
+  }
 
   private service(type: any, name: string, subtype: string): Service {
     return this.accessory.getServiceById(type, subtype) ?? this.accessory.addService(type, name, subtype)
@@ -198,6 +221,9 @@ export class RoombaAccessory {
 
   // Each report is the robot's full state, so only the newest one waiting behind a push needs applying.
   private queueState(state: Record<string, unknown>): Promise<void> {
+    if (this.history) {
+      void this.history.append(this.missions.observe(state, new Date()))
+    }
     this.pendingState = state
     this.draining ??= this.drainStates()
     return this.draining

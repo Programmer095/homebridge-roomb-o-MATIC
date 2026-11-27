@@ -1,3 +1,7 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import type { API, Logging, PlatformAccessory, Service } from 'homebridge'
 
 import { describe, expect, it, vi } from 'vitest'
@@ -447,6 +451,38 @@ describe('v1.2.1 behavior', () => {
     }
     finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('writes each finished mission to the history file from the robot reports', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'roomba-accessory-history-'))
+    try {
+      let emitState: (state: unknown) => void = () => undefined
+      const robot = {
+        start: vi.fn(async () => ({ ok: null })),
+        stop: vi.fn(async () => ({ ok: null })),
+        dock: vi.fn(async () => ({ ok: null })),
+        getRobotState: vi.fn(() => new Promise<Record<string, unknown>>(() => undefined)),
+        on: vi.fn((_event: string, listener: (...args: unknown[]) => void) => {
+          emitState = listener
+        }),
+        end: vi.fn(),
+      }
+      const historyPath = join(dir, 'history.jsonl')
+      const session = new RoombaAccessory(logger(), fakeApi(), fakeAccessory(), device, { robotFactory: () => robot, historyPath })
+      emitState({ batPct: 100, cleanMissionStatus: { cycle: 'none', phase: 'charge' }, bbrun: { hr: 519, min: 17 } })
+      emitState({ batPct: 100, cleanMissionStatus: { cycle: 'clean', phase: 'run', mssnM: 0 } })
+      emitState({ batPct: 70, cleanMissionStatus: { cycle: 'clean', phase: 'hmPostMsn', mssnM: 30 } })
+      emitState({ batPct: 69, cleanMissionStatus: { cycle: 'none', phase: 'charge', mssnM: 0 } })
+      await vi.waitFor(async () => {
+        const types = (await readFile(historyPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+        expect(types.map(entry => entry.type)).toEqual(['counters', 'mission'])
+        expect(types[1]).toMatchObject({ batteryStart: 100, batteryEnd: 69, robotMinutes: 30 })
+      })
+      session.dispose()
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
     }
   })
 
