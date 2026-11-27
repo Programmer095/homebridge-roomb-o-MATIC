@@ -35,6 +35,11 @@ function defaultRobotFactory(blid: string, password: string, ip: string, onError
   return new dorita980.Local(blid, password, ip, 2, { onError })
 }
 
+export interface RobotIdentity {
+  firmwareRevision?: string
+  model?: string
+}
+
 export class RoombaAccessory {
   private readonly robot: LocalRobot
   private readonly vacuumService: Service
@@ -81,6 +86,11 @@ export class RoombaAccessory {
 
     if (typeof this.robot.getRobotState === 'function') {
       this.log.info(`${this.device.name}: Advanced state polling enabled.`)
+      this.robot.on?.('state', (state) => {
+        if (state && typeof state === 'object') {
+          void this.applyHybridState(state as Record<string, unknown>)
+        }
+      })
       void this.fetchHybridState()
       this.statePollInterval = setInterval(() => {
         void this.fetchHybridState()
@@ -101,6 +111,8 @@ export class RoombaAccessory {
 
   private matter?: MatterBridge
   private pollInFlight = false
+  private lastTileState?: string
+  private reported: RobotIdentity = {}
 
   private service(type: any, name: string, subtype: string): Service {
     return this.accessory.getServiceById(type, subtype) ?? this.accessory.addService(type, name, subtype)
@@ -168,22 +180,62 @@ export class RoombaAccessory {
         15_000,
         'Timed out waiting for robot state',
       )
-      const battery = numberOrZero(state.batPct)
-      const mission = state.cleanMissionStatus as { phase?: string } | undefined
-      const phase = mission?.phase
-      const docked = phase === 'charge'
-      const charging = docked && battery < 100
-      const bin = state.bin as { full?: boolean } | undefined
-      const binFull = Boolean(bin?.full ?? false)
-      this.updateCharacteristics(battery, charging, binFull)
-      this.syncFan(phaseIsCleaning(phase))
-      await this.pushMatter(battery, charging, phase)
+      await this.applyHybridState(state)
     }
     catch (error) {
       this.log.error(`${this.device.name}: Hybrid state fetch failed — ${safeError(error, [this.device.robotpwd, this.device.blid])}`)
     }
     finally {
       this.pollInFlight = false
+    }
+  }
+
+  async applyHybridState(state: Record<string, unknown>): Promise<void> {
+    this.recordIdentity(state)
+    if (state.batPct === undefined || state.cleanMissionStatus === undefined) {
+      return
+    }
+    const battery = numberOrZero(state.batPct)
+    const mission = state.cleanMissionStatus as { phase?: string } | undefined
+    const phase = mission?.phase
+    const docked = phase === 'charge'
+    const charging = docked && battery < 100
+    const bin = state.bin as { full?: boolean } | undefined
+    const binFull = Boolean(bin?.full ?? false)
+    // The robot reports pose and timers several times a second while cleaning.
+    const tileState = JSON.stringify([battery, charging, binFull, phase])
+    if (tileState === this.lastTileState) {
+      return
+    }
+    this.lastTileState = tileState
+    this.updateCharacteristics(battery, charging, binFull)
+    this.syncFan(phaseIsCleaning(phase))
+    await this.pushMatter(battery, charging, phase)
+  }
+
+  async readIdentity(timeoutMs = 10_000): Promise<void> {
+    if (!this.robot.getRobotState || (this.device.softwareVer && this.device.model)) {
+      return
+    }
+    try {
+      const state = await withTimeout(
+        this.robot.getRobotState(['softwareVer', 'sku']),
+        timeoutMs,
+        'Timed out waiting for robot firmware',
+      )
+      this.recordIdentity(state)
+    }
+    catch (error) {
+      this.log.debug(`${this.device.name}: Robot did not report firmware — ${safeError(error, [this.device.robotpwd, this.device.blid])}`)
+    }
+  }
+
+  private recordIdentity(state: Record<string, unknown>): void {
+    if (typeof state.softwareVer === 'string' && state.softwareVer) {
+      this.reported.firmwareRevision = state.softwareVer
+    }
+    if (typeof state.sku === 'string' && state.sku) {
+      this.reported.model = state.sku
     }
   }
 
@@ -228,7 +280,7 @@ export class RoombaAccessory {
     )
   }
 
-  buildMatterDefinition(deviceType: unknown): ReturnType<typeof buildMatterDefinition> | undefined {
+  buildMatterDefinition(deviceType: unknown, previous: RobotIdentity = {}): ReturnType<typeof buildMatterDefinition> | undefined {
     if (!this.matterUuid) {
       return undefined
     }
@@ -237,8 +289,8 @@ export class RoombaAccessory {
       name: this.device.name,
       serialNumber: publicSerial(this.device.blid),
       deviceType,
-      model: this.device.model,
-      firmwareRevision: this.device.softwareVer,
+      model: this.device.model || this.reported.model || previous.model,
+      firmwareRevision: this.device.softwareVer || this.reported.firmwareRevision || previous.firmwareRevision,
       cleanMode: this.cleanMode,
       rooms: this.device.rooms ?? [],
       selectedRoomIds: this.selectedRoomIds,

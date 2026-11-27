@@ -246,7 +246,14 @@ export class RoombOMaticPlatform {
     if (!session.matterUuid || this.matterRegistered.has(session.matterUuid)) {
       return
     }
-    const definition = session.buildMatterDefinition(deviceType)
+    if (session.matterUuid) {
+      await session.readIdentity()
+    }
+    const previous = session.matterUuid ? this.cachedMatter.get(session.matterUuid) : undefined
+    const definition = session.buildMatterDefinition(deviceType, {
+      firmwareRevision: previous?.firmwareRevision,
+      model: previous?.model,
+    })
     if (!definition) {
       return
     }

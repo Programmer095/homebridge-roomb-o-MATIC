@@ -195,6 +195,136 @@ describe('v1.2.1 behavior', () => {
     session.dispose()
   })
 
+  it('pushes robot state as soon as the robot reports it, without waiting for the poll', async () => {
+    let emitState: (state: unknown) => void = () => undefined
+    const robot = {
+      start: vi.fn(async () => ({ ok: null })),
+      stop: vi.fn(async () => ({ ok: null })),
+      dock: vi.fn(async () => ({ ok: null })),
+      getRobotState: vi.fn(() => new Promise<Record<string, unknown>>(() => undefined)),
+      on: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+        if (event === 'state') {
+          emitState = listener
+        }
+      }),
+      end: vi.fn(),
+    }
+    const updateAccessoryState = vi.fn(async () => undefined)
+    const accessory = fakeAccessory()
+    const session = new RoombaAccessory(logger(), fakeApi(), accessory, device, {
+      robotFactory: () => robot,
+      matter: { uuid: { generate: (value: string) => `matter:${value}` }, updateAccessoryState },
+    })
+    const vacuum = (accessory as unknown as { services: FakeService[] }).services.find(service => service.subtype === 'vacuum')!
+
+    emitState({ batPct: 80, cleanMissionStatus: { phase: 'run' } })
+    await vi.waitFor(() => {
+      expect(vacuum.getCharacteristic(On).value).toBe(true)
+    })
+    emitState({ batPct: 80, cleanMissionStatus: { phase: 'hmUsrDock' } })
+    await vi.waitFor(() => {
+      expect(vacuum.getCharacteristic(On).value).toBe(false)
+    })
+    const runModes = () => updateAccessoryState.mock.calls
+      .filter(call => (call as unknown[])[1] === 'rvcRunMode')
+      .map(call => ((call as unknown[])[2] as { currentMode: number }).currentMode)
+    await vi.waitFor(() => {
+      expect(runModes()).toHaveLength(2)
+    })
+    expect(runModes()[0]).not.toBe(runModes()[1])
+    session.dispose()
+  })
+
+  it('does not re-push Matter state when a report changes nothing the tiles show', async () => {
+    let emitState: (state: unknown) => void = () => undefined
+    const robot = {
+      start: vi.fn(async () => ({ ok: null })),
+      stop: vi.fn(async () => ({ ok: null })),
+      dock: vi.fn(async () => ({ ok: null })),
+      getRobotState: vi.fn(() => new Promise<Record<string, unknown>>(() => undefined)),
+      on: vi.fn((_event: string, listener: (...args: unknown[]) => void) => {
+        emitState = listener
+      }),
+      end: vi.fn(),
+    }
+    const updateAccessoryState = vi.fn(async () => undefined)
+    const session = new RoombaAccessory(logger(), fakeApi(), fakeAccessory(), device, {
+      robotFactory: () => robot,
+      matter: { uuid: { generate: (value: string) => `matter:${value}` }, updateAccessoryState },
+    })
+    emitState({ batPct: 80, cleanMissionStatus: { phase: 'run' }, pose: { point: { x: 1, y: 1 } } })
+    emitState({ batPct: 80, cleanMissionStatus: { phase: 'run' }, pose: { point: { x: 2, y: 3 } } })
+    emitState({ batPct: 80, cleanMissionStatus: { phase: 'run' } })
+    const runModeCalls = () => updateAccessoryState.mock.calls.filter(call => (call as unknown[])[1] === 'rvcRunMode')
+    await vi.waitFor(() => {
+      expect(runModeCalls()).toHaveLength(1)
+    })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(runModeCalls()).toHaveLength(1)
+    session.dispose()
+  })
+
+  it('reports the firmware and model the robot itself publishes when config has neither', async () => {
+    const robot = {
+      start: vi.fn(async () => ({ ok: null })),
+      stop: vi.fn(async () => ({ ok: null })),
+      dock: vi.fn(async () => ({ ok: null })),
+      getRobotState: vi.fn(async () => ({
+        batPct: 100,
+        cleanMissionStatus: { phase: 'charge' },
+        softwareVer: '3.5.62+95',
+        sku: 'R671020',
+      })),
+      end: vi.fn(),
+    }
+    const session = new RoombaAccessory(logger(), fakeApi(), fakeAccessory(), device, { robotFactory: () => robot })
+    await session.readIdentity()
+    const definition = session.buildMatterDefinition({ name: 'RoboticVacuumCleaner' })!
+    expect(definition.firmwareRevision).toBe('3.5.62+95')
+    expect(definition.model).toBe('R671020')
+    session.dispose()
+  })
+
+  it('keeps configured firmware over what the robot reports, and fills the missing model from the robot', async () => {
+    const robot = {
+      start: vi.fn(async () => ({ ok: null })),
+      stop: vi.fn(async () => ({ ok: null })),
+      dock: vi.fn(async () => ({ ok: null })),
+      getRobotState: vi.fn(async () => ({ batPct: 100, cleanMissionStatus: { phase: 'charge' }, softwareVer: '3.5.62+95', sku: 'R671020' })),
+      end: vi.fn(),
+    }
+    const session = new RoombaAccessory(logger(), fakeApi(), fakeAccessory(), {
+      ...device,
+      softwareVer: '9.9.9',
+    }, { robotFactory: () => robot })
+    await session.readIdentity()
+    const definition = session.buildMatterDefinition({ name: 'RoboticVacuumCleaner' })!
+    expect(definition.firmwareRevision).toBe('9.9.9')
+    expect(definition.model).toBe('R671020')
+    session.dispose()
+  })
+
+  it('falls back to the previously published firmware when the robot does not answer', async () => {
+    const robot = {
+      start: vi.fn(async () => ({ ok: null })),
+      stop: vi.fn(async () => ({ ok: null })),
+      dock: vi.fn(async () => ({ ok: null })),
+      getRobotState: vi.fn(() => new Promise<Record<string, unknown>>(() => undefined)),
+      end: vi.fn(),
+    }
+    const session = new RoombaAccessory(logger(), fakeApi(), fakeAccessory(), device, { robotFactory: () => robot })
+    await session.readIdentity(20)
+    const definition = session.buildMatterDefinition({ name: 'RoboticVacuumCleaner' }, {
+      firmwareRevision: '3.5.62+95',
+      model: 'R671020',
+    })!
+    expect(definition.firmwareRevision).toBe('3.5.62+95')
+    expect(definition.model).toBe('R671020')
+    const unknown = session.buildMatterDefinition({ name: 'RoboticVacuumCleaner' }, { firmwareRevision: '0.0.0' })!
+    expect(unknown.firmwareRevision).toBe('0.0.0')
+    session.dispose()
+  })
+
   it('rejects the HomeKit write when the robot command fails', async () => {
     const robot = {
       start: vi.fn(async () => {
