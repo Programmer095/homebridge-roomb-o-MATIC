@@ -175,6 +175,38 @@ describe('platform discovery', () => {
     platform.shutdown()
   })
 
+  it('registers the Matter vacuum once when it is attached again during the firmware wait', async () => {
+    const { api, matterRegistered } = fakeApi(true)
+    const waiting: Array<(state: Record<string, unknown>) => void> = []
+    const platform = new RoombOMaticPlatform(fakeLogger(), {
+      platform: PLATFORM_NAME,
+      devices: [device],
+    }, api, {
+      robotFactory: () => ({
+        start: async () => undefined,
+        stop: async () => undefined,
+        dock: async () => undefined,
+        getRobotState: (fields: string[]) => fields.includes('softwareVer')
+          ? new Promise<Record<string, unknown>>((resolve) => {
+              waiting.push(resolve)
+            })
+          : new Promise<Record<string, unknown>>(() => undefined),
+        end: () => undefined,
+      }),
+    })
+    await platform.discoverDevices()
+    await platform.discoverDevices()
+    for (const resolve of waiting) {
+      resolve({ softwareVer: '3.5.62+95', sku: 'R671020' })
+    }
+    await vi.waitFor(() => {
+      expect(matterRegistered.length).toBeGreaterThan(0)
+    })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(matterRegistered).toHaveLength(1)
+    platform.shutdown()
+  })
+
   it('removes a cached accessory that the local configuration no longer lists', async () => {
     const { api, unregistered, Accessory } = fakeApi()
     const platform = new RoombOMaticPlatform(fakeLogger(), {

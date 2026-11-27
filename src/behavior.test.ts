@@ -3,6 +3,7 @@ import type { API, Logging, PlatformAccessory, Service } from 'homebridge'
 import { describe, expect, it, vi } from 'vitest'
 
 import { RoombaAccessory, type RobotFactory } from './accessory.js'
+import { RUN_MODE_CLEANING, RUN_MODE_IDLE } from './mission.js'
 import { getRoombas } from './roomba.js'
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
 import type { DeviceConfig } from './settings.js'
@@ -261,6 +262,76 @@ describe('v1.2.1 behavior', () => {
     })
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(runModeCalls()).toHaveLength(1)
+    session.dispose()
+  })
+
+  it('pushes the same state again after a failed Matter push', async () => {
+    let emitState: (state: unknown) => void = () => undefined
+    const robot = {
+      start: vi.fn(async () => ({ ok: null })),
+      stop: vi.fn(async () => ({ ok: null })),
+      dock: vi.fn(async () => ({ ok: null })),
+      getRobotState: vi.fn(() => new Promise<Record<string, unknown>>(() => undefined)),
+      on: vi.fn((_event: string, listener: (...args: unknown[]) => void) => {
+        emitState = listener
+      }),
+      end: vi.fn(),
+    }
+    let fail = true
+    const updateAccessoryState = vi.fn(async () => {
+      if (fail) {
+        throw new Error('not ready')
+      }
+    })
+    const session = new RoombaAccessory(logger(), fakeApi(), fakeAccessory(), device, {
+      robotFactory: () => robot,
+      matter: { uuid: { generate: (value: string) => `matter:${value}` }, updateAccessoryState },
+    })
+    const runModeCalls = () => updateAccessoryState.mock.calls.filter(call => (call as unknown[])[1] === 'rvcRunMode')
+    emitState({ batPct: 80, cleanMissionStatus: { phase: 'run' } })
+    await vi.waitFor(() => {
+      expect(updateAccessoryState).toHaveBeenCalled()
+    })
+    fail = false
+    emitState({ batPct: 80, cleanMissionStatus: { phase: 'run' } })
+    await vi.waitFor(() => {
+      expect(runModeCalls()).toHaveLength(1)
+    })
+    session.dispose()
+  })
+
+  it('applies robot reports in order even when an earlier Matter push is slow', async () => {
+    let emitState: (state: unknown) => void = () => undefined
+    const robot = {
+      start: vi.fn(async () => ({ ok: null })),
+      stop: vi.fn(async () => ({ ok: null })),
+      dock: vi.fn(async () => ({ ok: null })),
+      getRobotState: vi.fn(() => new Promise<Record<string, unknown>>(() => undefined)),
+      on: vi.fn((_event: string, listener: (...args: unknown[]) => void) => {
+        emitState = listener
+      }),
+      end: vi.fn(),
+    }
+    let calls = 0
+    const updateAccessoryState = vi.fn(async () => {
+      calls += 1
+      if (calls === 1) {
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+    })
+    const session = new RoombaAccessory(logger(), fakeApi(), fakeAccessory(), device, {
+      robotFactory: () => robot,
+      matter: { uuid: { generate: (value: string) => `matter:${value}` }, updateAccessoryState },
+    })
+    emitState({ batPct: 80, cleanMissionStatus: { phase: 'run' } })
+    emitState({ batPct: 80, cleanMissionStatus: { phase: 'hmUsrDock' } })
+    const runModes = () => updateAccessoryState.mock.calls
+      .filter(call => (call as unknown[])[1] === 'rvcRunMode')
+      .map(call => ((call as unknown[])[2] as { currentMode: number }).currentMode)
+    await vi.waitFor(() => {
+      expect(runModes()).toHaveLength(2)
+    })
+    expect(runModes()).toEqual([RUN_MODE_CLEANING, RUN_MODE_IDLE])
     session.dispose()
   })
 

@@ -88,7 +88,7 @@ export class RoombaAccessory {
       this.log.info(`${this.device.name}: Advanced state polling enabled.`)
       this.robot.on?.('state', (state) => {
         if (state && typeof state === 'object') {
-          void this.applyHybridState(state as Record<string, unknown>)
+          void this.queueState(state as Record<string, unknown>)
         }
       })
       void this.fetchHybridState()
@@ -112,6 +112,7 @@ export class RoombaAccessory {
   private matter?: MatterBridge
   private pollInFlight = false
   private lastTileState?: string
+  private stateChain: Promise<void> = Promise.resolve()
   private reported: RobotIdentity = {}
 
   private service(type: any, name: string, subtype: string): Service {
@@ -180,7 +181,7 @@ export class RoombaAccessory {
         15_000,
         'Timed out waiting for robot state',
       )
-      await this.applyHybridState(state)
+      await this.queueState(state)
     }
     catch (error) {
       this.log.error(`${this.device.name}: Hybrid state fetch failed — ${safeError(error, [this.device.robotpwd, this.device.blid])}`)
@@ -188,6 +189,12 @@ export class RoombaAccessory {
     finally {
       this.pollInFlight = false
     }
+  }
+
+  // Matter pushes are several awaits long; serializing keeps an older report from landing after a newer one.
+  private queueState(state: Record<string, unknown>): Promise<void> {
+    this.stateChain = this.stateChain.then(() => this.applyHybridState(state)).catch(() => undefined)
+    return this.stateChain
   }
 
   async applyHybridState(state: Record<string, unknown>): Promise<void> {
@@ -207,10 +214,11 @@ export class RoombaAccessory {
     if (tileState === this.lastTileState) {
       return
     }
-    this.lastTileState = tileState
     this.updateCharacteristics(battery, charging, binFull)
     this.syncFan(phaseIsCleaning(phase))
-    await this.pushMatter(battery, charging, phase)
+    if (await this.pushMatter(battery, charging, phase)) {
+      this.lastTileState = tileState
+    }
   }
 
   async readIdentity(timeoutMs = 10_000): Promise<void> {
@@ -376,9 +384,9 @@ export class RoombaAccessory {
     service.setCharacteristic(this.api.hap.Characteristic.On, cleaning)
   }
 
-  private async pushMatter(battery: number, charging: boolean, phase: string | undefined): Promise<void> {
+  private async pushMatter(battery: number, charging: boolean, phase: string | undefined): Promise<boolean> {
     if (!this.matter?.updateAccessoryState || !this.matterUuid) {
-      return
+      return true
     }
     const percent = Math.max(0, Math.min(200, Math.round(battery * 2)))
     try {
@@ -392,9 +400,11 @@ export class RoombaAccessory {
       await this.matter.updateAccessoryState(this.matterUuid, 'rvcRunMode', {
         currentMode: phaseIsCleaning(phase) ? RUN_MODE_CLEANING : RUN_MODE_IDLE,
       })
+      return true
     }
     catch (error) {
       this.log.error(`${this.device.name}: Matter state update failed — ${safeError(error, [this.device.robotpwd, this.device.blid])}`)
+      return false
     }
   }
 }

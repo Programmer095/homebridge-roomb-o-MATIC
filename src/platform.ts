@@ -30,6 +30,7 @@ export class RoombOMaticPlatform {
   private readonly sessions = new Map<string, RoombaAccessory>()
   private readonly matterRegistered = new Set<string>()
   private readonly cachedMatter = new Map<string, MatterAccessory>()
+  private readonly matterPublishing = new Set<string>()
   private readonly matterIndex: MatterDeviceIndexEntry[] = []
   private retryAttempt = 0
   private retryTimer?: ReturnType<typeof setTimeout>
@@ -243,13 +244,28 @@ export class RoombOMaticPlatform {
     if (!matterPreferenceEnabled(this.config.enableMatter, Boolean(deviceType && matter?.registerPlatformAccessories))) {
       return
     }
-    if (!session.matterUuid || this.matterRegistered.has(session.matterUuid)) {
+    const matterUuid = session.matterUuid
+    if (!matterUuid || this.matterRegistered.has(matterUuid) || this.matterPublishing.has(matterUuid)) {
       return
     }
-    if (session.matterUuid) {
-      await session.readIdentity()
+    this.matterPublishing.add(matterUuid)
+    try {
+      await this.registerMatter(matter!, deviceType, session, device, matterUuid)
     }
-    const previous = session.matterUuid ? this.cachedMatter.get(session.matterUuid) : undefined
+    finally {
+      this.matterPublishing.delete(matterUuid)
+    }
+  }
+
+  private async registerMatter(
+    matter: MatterApi,
+    deviceType: unknown,
+    session: RoombaAccessory,
+    device: DeviceConfig,
+    matterUuid: string,
+  ): Promise<void> {
+    await session.readIdentity()
+    const previous = this.cachedMatter.get(matterUuid)
     const definition = session.buildMatterDefinition(deviceType, {
       firmwareRevision: previous?.firmwareRevision,
       model: previous?.model,
@@ -261,9 +277,9 @@ export class RoombOMaticPlatform {
     const cached = this.cachedMatter.get(fresh.UUID)
     const matterAccessory = cached ? Object.assign(cached, fresh) : fresh
     try {
-      await matter!.registerPlatformAccessories!(PLUGIN_NAME, PLATFORM_NAME, [matterAccessory as MatterAccessory])
+      await matter.registerPlatformAccessories!(PLUGIN_NAME, PLATFORM_NAME, [matterAccessory as MatterAccessory])
       this.matterRegistered.add(fresh.UUID)
-      await this.pushInitialMatterState(matter!, fresh.UUID, fresh.clusters)
+      await this.pushInitialMatterState(matter, fresh.UUID, fresh.clusters)
       this.rememberMatterDevice(device.name, fresh.serialNumber, fresh.UUID)
       this.log.info(`Published Matter vacuum '${device.name}'. Pair it from the plugin page with its own code, not the Homebridge bridge code.`)
     }
