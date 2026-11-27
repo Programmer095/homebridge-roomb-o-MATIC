@@ -335,6 +335,121 @@ describe('v1.2.1 behavior', () => {
     session.dispose()
   })
 
+  it('calls the Matter API as a method so it keeps its own this', async () => {
+    let emitState: (state: unknown) => void = () => undefined
+    const robot = {
+      start: vi.fn(async () => ({ ok: null })),
+      stop: vi.fn(async () => ({ ok: null })),
+      dock: vi.fn(async () => ({ ok: null })),
+      getRobotState: vi.fn(() => new Promise<Record<string, unknown>>(() => undefined)),
+      on: vi.fn((_event: string, listener: (...args: unknown[]) => void) => {
+        emitState = listener
+      }),
+      end: vi.fn(),
+    }
+    const pushed: string[] = []
+    const matter = {
+      uuid: { generate: (value: string) => `matter:${value}` },
+      clusters: new Set(['powerSource', 'rvcOperationalState', 'rvcRunMode']),
+      async updateAccessoryState(this: { clusters: Set<string> }, _uuid: string, cluster: string) {
+        if (!this.clusters.has(cluster)) {
+          throw new Error(`unknown cluster ${cluster}`)
+        }
+        pushed.push(cluster)
+      },
+    }
+    const log = logger()
+    const session = new RoombaAccessory(log, fakeApi(), fakeAccessory(), device, { robotFactory: () => robot, matter })
+    emitState({ batPct: 80, cleanMissionStatus: { phase: 'run' } })
+    await vi.waitFor(() => {
+      expect(pushed).toEqual(['powerSource', 'rvcOperationalState', 'rvcRunMode'])
+    })
+    expect(log.lines.some(line => line.includes('Matter state update failed'))).toBe(false)
+    session.dispose()
+  })
+
+  it('applies only the newest report that arrived while a Matter push was stalled', async () => {
+    let emitState: (state: unknown) => void = () => undefined
+    const robot = {
+      start: vi.fn(async () => ({ ok: null })),
+      stop: vi.fn(async () => ({ ok: null })),
+      dock: vi.fn(async () => ({ ok: null })),
+      getRobotState: vi.fn(() => new Promise<Record<string, unknown>>(() => undefined)),
+      on: vi.fn((_event: string, listener: (...args: unknown[]) => void) => {
+        emitState = listener
+      }),
+      end: vi.fn(),
+    }
+    let release: () => void = () => undefined
+    let calls = 0
+    const updateAccessoryState = vi.fn(async () => {
+      calls += 1
+      if (calls === 1) {
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+      }
+    })
+    const session = new RoombaAccessory(logger(), fakeApi(), fakeAccessory(), device, {
+      robotFactory: () => robot,
+      matter: { uuid: { generate: (value: string) => `matter:${value}` }, updateAccessoryState },
+    })
+    emitState({ batPct: 80, cleanMissionStatus: { phase: 'run' } })
+    for (let battery = 79; battery > 40; battery -= 1) {
+      emitState({ batPct: battery, cleanMissionStatus: { phase: battery % 2 ? 'hmUsrDock' : 'run' } })
+    }
+    emitState({ batPct: 40, cleanMissionStatus: { phase: 'hmUsrDock' } })
+    release()
+    const powerUpdates = () => updateAccessoryState.mock.calls
+      .filter(call => (call as unknown[])[1] === 'powerSource')
+      .map(call => ((call as unknown[])[2] as { batPercentRemaining: number }).batPercentRemaining)
+    await vi.waitFor(() => {
+      expect(powerUpdates()).toHaveLength(2)
+    })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(powerUpdates()).toEqual([160, 80])
+    session.dispose()
+  })
+
+  it('gives up on a Matter push that never answers and applies the next report', async () => {
+    vi.useFakeTimers()
+    try {
+      let emitState: (state: unknown) => void = () => undefined
+      const robot = {
+        start: vi.fn(async () => ({ ok: null })),
+        stop: vi.fn(async () => ({ ok: null })),
+        dock: vi.fn(async () => ({ ok: null })),
+        getRobotState: vi.fn(() => new Promise<Record<string, unknown>>(() => undefined)),
+        on: vi.fn((_event: string, listener: (...args: unknown[]) => void) => {
+          emitState = listener
+        }),
+        end: vi.fn(),
+      }
+      let calls = 0
+      const updateAccessoryState = vi.fn(() => {
+        calls += 1
+        return calls === 1 ? new Promise<void>(() => undefined) : Promise.resolve()
+      })
+      const log = logger()
+      const session = new RoombaAccessory(log, fakeApi(), fakeAccessory(), device, {
+        robotFactory: () => robot,
+        matter: { uuid: { generate: (value: string) => `matter:${value}` }, updateAccessoryState },
+      })
+      emitState({ batPct: 80, cleanMissionStatus: { phase: 'run' } })
+      emitState({ batPct: 70, cleanMissionStatus: { phase: 'hmUsrDock' } })
+      await vi.advanceTimersByTimeAsync(10_000)
+      const runModes = updateAccessoryState.mock.calls
+        .filter(call => (call as unknown[])[1] === 'rvcRunMode')
+        .map(call => ((call as unknown[])[2] as { currentMode: number }).currentMode)
+      expect(runModes).toEqual([RUN_MODE_IDLE])
+      expect(log.lines.some(line => line.includes('Timed out pushing Matter powerSource'))).toBe(true)
+      session.dispose()
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('reports the firmware and model the robot itself publishes when config has neither', async () => {
     const robot = {
       start: vi.fn(async () => ({ ok: null })),

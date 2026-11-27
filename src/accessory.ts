@@ -18,6 +18,8 @@ import { withTimeout } from './timeout.js'
 import { sanitizeDevice } from './discoveryPlan.js'
 import type { CleanMode, DeviceConfig } from './settings.js'
 
+const MATTER_PUSH_TIMEOUT_MS = 10_000
+
 export type RobotFactory = (
   blid: string,
   password: string,
@@ -112,7 +114,8 @@ export class RoombaAccessory {
   private matter?: MatterBridge
   private pollInFlight = false
   private lastTileState?: string
-  private stateChain: Promise<void> = Promise.resolve()
+  private pendingState?: Record<string, unknown>
+  private draining?: Promise<void>
   private reported: RobotIdentity = {}
 
   private service(type: any, name: string, subtype: string): Service {
@@ -173,28 +176,44 @@ export class RoombaAccessory {
       return
     }
     this.pollInFlight = true
+    let state: Record<string, unknown>
     try {
       // Wait only for fields every local robot publishes. `bin` is optional;
       // dorita980 blocks forever when a requested field never arrives.
-      const state = await withTimeout(
+      state = await withTimeout(
         this.robot.getRobotState(['batPct', 'cleanMissionStatus']),
         15_000,
         'Timed out waiting for robot state',
       )
-      await this.queueState(state)
     }
     catch (error) {
       this.log.error(`${this.device.name}: Hybrid state fetch failed — ${safeError(error, [this.device.robotpwd, this.device.blid])}`)
+      return
     }
     finally {
       this.pollInFlight = false
     }
+    await this.queueState(state)
   }
 
-  // Matter pushes are several awaits long; serializing keeps an older report from landing after a newer one.
+  // Each report is the robot's full state, so only the newest one waiting behind a push needs applying.
   private queueState(state: Record<string, unknown>): Promise<void> {
-    this.stateChain = this.stateChain.then(() => this.applyHybridState(state)).catch(() => undefined)
-    return this.stateChain
+    this.pendingState = state
+    this.draining ??= this.drainStates()
+    return this.draining
+  }
+
+  private async drainStates(): Promise<void> {
+    try {
+      while (this.pendingState) {
+        const state = this.pendingState
+        this.pendingState = undefined
+        await this.applyHybridState(state).catch(() => undefined)
+      }
+    }
+    finally {
+      this.draining = undefined
+    }
   }
 
   async applyHybridState(state: Record<string, unknown>): Promise<void> {
@@ -390,14 +409,18 @@ export class RoombaAccessory {
     }
     const percent = Math.max(0, Math.min(200, Math.round(battery * 2)))
     try {
-      await this.matter.updateAccessoryState(this.matterUuid, 'powerSource', {
+      const matter = this.matter
+      const uuid = this.matterUuid
+      const push = (cluster: string, attributes: Record<string, unknown>) =>
+        withTimeout(matter.updateAccessoryState!(uuid, cluster, attributes), MATTER_PUSH_TIMEOUT_MS, `Timed out pushing Matter ${cluster}`)
+      await push('powerSource', {
         batPercentRemaining: percent,
         batChargeLevel: battery <= 15 ? 1 : 0,
       })
-      await this.matter.updateAccessoryState(this.matterUuid, 'rvcOperationalState', {
+      await push('rvcOperationalState', {
         operationalState: phaseToOperational(phase, charging),
       })
-      await this.matter.updateAccessoryState(this.matterUuid, 'rvcRunMode', {
+      await push('rvcRunMode', {
         currentMode: phaseIsCleaning(phase) ? RUN_MODE_CLEANING : RUN_MODE_IDLE,
       })
       return true
